@@ -95,3 +95,13 @@ test("returns null when there is no price or no currency", () => {
   expect(extract("<title>Contact</title>")).toBeNull();
   expect(extract(jsonLd({ "@type": "Product", name: "Mug", offers: { price: 10 } }))).toBeNull();
 });
+
+describe("hostile pages", () => {
+  test("handles very deep nesting quickly", () => {
+    const depth = 100_000;
+    const html = `${'<div itemscope itemtype="https://schema.org/Product" itemprop="name">'.repeat(depth)}`;
+    const startedAt = Date.now();
+    expect(extractProduct(html, "https://shop.example/p")).toBeNull();
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+  });
+});

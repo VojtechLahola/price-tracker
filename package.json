@@ -16,7 +16,8 @@
     "build": "npm run build -w web && npm run build -w server",
     "start": "npm start -w server",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
-    "test": "npm test -w server && npm test -w web"
+    "test": "npm test -w server && npm test -w web",
+    "demo:shop": "node demo/shop.mjs"
   },
   "devDependencies": {
     "concurrently": "^10.1.0"

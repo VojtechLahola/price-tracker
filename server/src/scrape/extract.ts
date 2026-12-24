@@ -1,4 +1,6 @@
-import { load, type Cheerio, type CheerioAPI } from "cheerio";
+import { DomHandler, type Document, type Element } from "domhandler";
+import { findAll, getElementsByTagName, textContent } from "domutils";
+import { parseDocument, Parser } from "htmlparser2";
 import type { ScrapedProduct } from "../scrape.types.js";
 import { parsePrice } from "./price.js";
 
@@ -7,12 +9,18 @@ type Candidate = { [Key in keyof ScrapedProduct]: ScrapedProduct[Key] | null };
 type Offer = Pick<Candidate, "price" | "currency" | "inStock">;
 
 const MAX_NAME_LENGTH = 300;
+// Pages are untrusted: these limits stop a hostile one from keeping the server busy.
+const MAX_MICRODATA_PRODUCTS = 20;
+const MAX_MICRODATA_PROPERTIES = 2_000;
+const MAX_ANCESTORS = 100;
+const MAX_DEPTH = 5_000;
 
 /** Finds the product on a page, or returns null if it has no readable name, price and currency. */
 export function extractProduct(html: string, pageUrl: string): ScrapedProduct | null {
-  const $ = load(html);
+  const page = parsePage(html);
+  if (!page) return null;
   // Ordered from the most to the least reliable source.
-  const candidates = [fromJsonLd($, pageUrl), fromMicrodata($, pageUrl), fromMetaTags($, pageUrl)]
+  const candidates = [fromJsonLd(page, pageUrl), fromMicrodata(page, pageUrl), fromMetaTags(page, pageUrl)]
     .filter((candidate) => candidate !== null);
 
   const main = candidates.find((candidate) => candidate.price !== null);
@@ -20,7 +28,7 @@ export function extractProduct(html: string, pageUrl: string): ScrapedProduct | 
 
   // Details missing next to the price are often present in another source.
   const sources = [main, ...candidates];
-  const name = firstValue(sources.map((source) => source.name)) ?? cleanText($("title").first().text());
+  const name = firstValue(sources.map((source) => source.name)) ?? cleanText(textContent(getElementsByTagName("title", page, true, 1)));
   const currency = firstValue(sources.map((source) => source.currency));
   if (!name || !currency) return null;
 
@@ -33,17 +41,37 @@ export function extractProduct(html: string, pageUrl: string): ScrapedProduct | 
   };
 }
 
+/** Parsing gets slower with every level of nesting, so give up on absurdly deep pages. */
+class DepthLimitedHandler extends DomHandler {
+  override onopentag(name: string, attributes: Record<string, string>): void {
+    if (this.tagStack.length > MAX_DEPTH) throw new RangeError("The page is nested too deeply");
+    super.onopentag(name, attributes);
+  }
+}
+
+function parsePage(html: string): Document | null {
+  const handler = new DepthLimitedHandler();
+  try {
+    new Parser(handler).end(html);
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+  return handler.root;
+}
+
 // ---------- JSON-LD ----------
 
-function fromJsonLd($: CheerioAPI, pageUrl: string): Candidate | null {
+function fromJsonLd(page: Document, pageUrl: string): Candidate | null {
   const products: Json[] = [];
-  $('script[type*="ld+json"]').each((_index, script) => {
+  for (const script of getElementsByTagName("script", page, true)) {
+    if (!script.attribs.type?.toLowerCase().includes("ld+json")) continue;
     try {
-      products.push(...findProducts(JSON.parse($(script).text())));
+      products.push(...findProducts(JSON.parse(textContent(script))));
     } catch {
       // One broken block must not hide the valid ones.
     }
-  });
+  }
 
   // A page may also describe related products; the one linking to this page is the main one.
   const candidates = pageMatchFirst(products, pageUrl).map((product) => readProduct(product, pageUrl));
@@ -140,44 +168,62 @@ function linksToPage(item: Json, pageUrl: string): boolean {
 
 // ---------- Microdata ----------
 
-function fromMicrodata($: CheerioAPI, pageUrl: string): Candidate | null {
-  const products = $('[itemscope][itemtype*="schema.org/Product"]').toArray();
-  const candidates = products.map((element): Candidate => {
-    const product = $(element);
-    const offer = findProp($, product, "offers").first();
+function fromMicrodata(page: Document, pageUrl: string): Candidate | null {
+  const products = findAll(
+    (element) => "itemscope" in element.attribs && /schema\.org\/Product/.test(element.attribs.itemtype ?? ""),
+    page.children,
+  ).slice(0, MAX_MICRODATA_PRODUCTS);
+  if (products.length === 0) return null;
+  const properties = findAll((element) => "itemprop" in element.attribs, page.children)
+    .slice(0, MAX_MICRODATA_PROPERTIES)
+    .map((element) => ({ element, names: element.attribs.itemprop!.split(/\s+/), owner: findOwner(element) }));
+
+  /** Finds a property of this item only, e.g. the product's name but not its brand's name. */
+  const findProp = (item: Element | undefined, name: string) =>
+    item && properties.find(({ owner, names }) => owner === item && names.includes(name))?.element;
+
+  const candidates = products.map((product): Candidate => {
+    const offer = findProp(product, "offers");
     // Some shops put the price directly on the product, without an Offer.
-    const read = (name: string) =>
-      readProp(findProp($, offer, name)) ?? readProp(findProp($, product, name));
+    const read = (name: string) => readProp(findProp(offer, name)) ?? readProp(findProp(product, name));
 
     return {
-      name: cleanText(readProp(findProp($, product, "name"))),
+      name: cleanText(readProp(findProp(product, "name"))),
       price: parsePrice(read("lowPrice")) ?? parsePrice(read("price")),
       currency: parseCurrency(read("priceCurrency")),
-      imageUrl: resolveImage(readProp(findProp($, product, "image")), pageUrl),
+      imageUrl: resolveImage(readProp(findProp(product, "image")), pageUrl),
       inStock: parseAvailability(read("availability")),
     };
   });
   return candidates.find((candidate) => candidate.price !== null) ?? candidates[0] ?? null;
 }
 
-/** Finds a property of this item only, e.g. the product's name but not its brand's name. */
-function findProp($: CheerioAPI, scope: Cheerio<any>, name: string): Cheerio<any> {
-  return scope.find(`[itemprop~="${name}"]`)
-    .filter((_index, element) => $(element).parent().closest("[itemscope]").is(scope));
+/** The item that a property belongs to is its closest ancestor with "itemscope". */
+function findOwner(element: Element): Element | null {
+  let parent = element.parent;
+  for (let steps = 0; parent && steps < MAX_ANCESTORS; steps++) {
+    if ("attribs" in parent && "itemscope" in parent.attribs) return parent;
+    parent = parent.parent;
+  }
+  return null;
 }
 
-function readProp(element: Cheerio<any>): string | null {
-  const first = element.first();
-  if (first.length === 0) return null;
-  return first.attr("content") ?? first.attr("href") ?? first.attr("src") ?? first.text();
+function readProp(element: Element | undefined): string | null {
+  if (!element) return null;
+  const { content, href, src } = element.attribs;
+  return content ?? href ?? src ?? textContent(element);
 }
 
 // ---------- Meta tags ----------
 
-function fromMetaTags($: CheerioAPI, pageUrl: string): Candidate {
-  const meta = (...names: string[]) => firstValue(names.map(
-    (name) => $(`meta[property="${name}"], meta[name="${name}"]`).first().attr("content") ?? null,
-  ));
+function fromMetaTags(page: Document, pageUrl: string): Candidate {
+  const values = new Map<string, string>();
+  for (const { attribs } of getElementsByTagName("meta", page, true)) {
+    for (const key of [attribs.property, attribs.name]) {
+      if (key && attribs.content !== undefined && !values.has(key)) values.set(key, attribs.content);
+    }
+  }
+  const meta = (...names: string[]) => firstValue(names.map((name) => values.get(name) ?? null));
   return {
     name: cleanText(meta("og:title")),
     price: parsePrice(meta("product:sale_price:amount", "product:price:amount", "og:price:amount")),
@@ -217,7 +263,7 @@ function resolveImage(value: unknown, pageUrl: string): string | null {
 function cleanText(value: unknown): string | null {
   if (typeof value !== "string") return null;
   // JSON-LD names often contain HTML entities such as &amp;
-  const decoded = value.includes("&") ? load(value.replaceAll("<", "&lt;"), null, false).text() : value;
+  const decoded = value.includes("&") ? textContent(parseDocument(value.replaceAll("<", "&lt;"))) : value;
   return decoded.replace(/\s+/g, " ").trim().slice(0, MAX_NAME_LENGTH) || null;
 }
 
